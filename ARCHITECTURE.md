@@ -1,215 +1,163 @@
-# Architecture and roadmap
+# Tomato Live Architecture
 
-The npm workspaces separate Express and Vite. The API composition root is apps/api/src/server.ts. createApp accepts infrastructure clients so tests exercise the same routes against real services. PostgreSQL owns transactional state. Redis holds transient data. Future API and worker processes share domain modules.
+## System context
 
-## Contract decisions
+```mermaid
+flowchart LR
+  Customer["Customer / account / demo UI"]
+  Restaurant["Restaurant UI"]
+  Rider["Rider UI / simulator"]
+  Admin["Operations / admin UI"]
+  Api["Express API\nthin routes + Zod"]
+  Pg[("PostgreSQL\norders, identity, payments, dispatch")]
+  Redis[("Redis\nGEO, presence, quota, pub/sub")]
+  Worker["Dispatch worker\noutbox + BullMQ"]
+  Provider["Optional AI provider\nGemini / Groq / OpenAI"]
 
-POST /api/eval/actors returns 200 with the three unwrapped arrays. Counts are integers from 0 through 1,000 per group. The hook accepts latitude ±90 and longitude ±180. Customer coordinates use the supplied center. Riders and restaurants are seeded on a small ring around that center with latitude clamped to the Redis GEO range. A rider becomes discoverable after an accepted location ping. Capacity is a positive signed 32-bit integer. Tokens expire after eight hours. UUIDs identify both user and role profile. Role matching at profile creation is enforced by provision, not a database discriminator.
+  Customer -->|REST / SSE| Api
+  Restaurant -->|REST| Api
+  Rider -->|REST locations / offers| Api
+  Admin -->|REST / metrics| Api
+  Api <--> Pg
+  Api <--> Redis
+  Api -->|enqueue / outbox| Worker
+  Worker <--> Pg
+  Worker <--> Redis
+  Api -->|authorized tool evidence| Provider
+```
 
-Open questions for later phases include automated refunds, and delay thresholds. Plan integer minor units, authenticated ownership and server timestamps. Resolve each before its implementation. Preserve the exact evaluator paths and fields in PROBLEM_STATEMENT.md.
+The combined `npm start` host forks the API and worker as separate child processes. They share PostgreSQL and Redis but have independent HTTP and process lifecycles. The React UI can be served by the API or run through Vite.
 
-## Sequence
+## Runtime flow
 
-1. Foundation and schema, JWT, evaluator actors and service status.
-2. Order transitions, history, per-user idempotency and signed payments. Use a transaction with guarded updates and a persisted response. Register raw webhook parsing before JSON decoding. Verify t plus dot plus original bytes against X-Signature. Use PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test only for evaluation.
-3. Redis GEO and timestamped presence. Exclude silence of 60 seconds even if stale GEO entries remain.
-4. Commit READY and outbox together. Relay to BullMQ with bounded retries. Duplicate execution is possible. Lock order then rider consistently, check offer ownership and expiry against database time after locking, allocate a free slot and close the offer atomically. Expired open rows must close before replacement. Test concurrent accept, crash recovery and capacity.
-5. Authorized SSE with an initial snapshot, Redis Pub/Sub updates and recalculated ETA.
-6. Authorized read-only tool calls for support with deterministic fallback and delay classification.
-7. Customer, restaurant, rider and admin workflows with real APIs, Leaflet and Recharts.
-8. Race suite and simulator. Distinguish G2's 200 orders from the 300-order evaluation load.
-9. Verify mandatory paths first, then batching, surge and rate limiting.
-10. With permission publish a qualifying public repository, deploy, test live and audit.
+### Order lifecycle
 
+```mermaid
+stateDiagram-v2
+  [*] --> PLACED
+  PLACED --> ACCEPTED: restaurant accepts after payment
+  ACCEPTED --> READY: restaurant marks ready
+  READY --> PICKED_UP: assigned rider
+  PICKED_UP --> DELIVERED: assigned rider
+  PLACED --> CANCELLED: customer/restaurant/admin rules
+  ACCEPTED --> CANCELLED
+  READY --> CANCELLED
+  PICKED_UP --> CANCELLED
+```
 
-## Phase 2 contract
+1. `POST /api/orders` validates an order and `Idempotency-Key`, then persists the order and idempotency response in PostgreSQL.
+2. A signed payment webhook verifies raw bytes and a replay-safe provider event ID. It records `PaymentEvent` and enables legal restaurant acceptance.
+3. Restaurant acceptance and preparation transitions are role and ownership checked.
+4. Marking READY records dispatch timing and creates dispatch work outside the HTTP handler.
+5. The worker/relay finds eligible riders by scoped Redis GEO presence and PostgreSQL availability, writes a pending offer and schedules its 30-second expiry.
+6. Offer acceptance locks the order and rider row, rechecks deadline, rider scope, online presence and capacity, and creates an assignment plus outbox event in one PostgreSQL transaction.
+7. Pickup and delivery are limited to the assigned rider. Capacity is released by a database update in the terminal transition.
 
-Use JSON and Bearer JWT for order routes. POST /api/orders accepts restaurant_id (UUID) and 1–100 items with name (1–120 characters after trimming), quantity (1–1,000) and unit_price. Money is positive integer INR paise, including total and payment amount, capped at 2,147,483,647. Mock prices come from the request because there is no menu in the brief. The customer identity always comes from authentication. All order responses include id, status, total and paid. GET /api/orders/:id also returns items and restaurant_id.
+### Tracking flow
 
-Idempotency-Key is 1–128 visible ASCII characters excluding comma. Zod fixes property order, lowercases restaurant UUIDs and trims names. Array order matters. A SHA-256 fingerprint of the normalized JSON and the original 201 response are held indefinitely under customer, operation and key. Preallocating a UUID makes the response available before inserting the order. A unique insert using ON CONFLICT DO NOTHING arbitrates concurrent claims. At READ COMMITTED the losing transaction reads the committed snapshot on its next statement. A fingerprint mismatch returns 409 IDEMPOTENCY_CONFLICT. A matching retry returns 201 with the original snapshot even after payment. GET returns current state. A failed transaction releases the claim.
+`GET /api/orders/:id/track` opens an SSE stream after ownership validation. PostgreSQL supplies the authoritative order and assignment snapshot. Redis supplies the latest rider fix and publishes location/status changes. The tracking hub merges snapshot and Pub/Sub invalidations, suppresses stale fixes and sends status, assignment or location events. Heartbeats keep proxies and clients informed.
 
-POST /api/orders/:id/status expects a status field. Owners can read their own orders. Admins can read any order. Riders can read only while actively assigned.
+### Support flow
 
-| Actor | Permitted changes |
+Support requests are authenticated and ownership checked. The server first obtains structured facts from PostgreSQL and Redis. Native tool calls are limited, strictly argument checked and scoped to the order. The provider can format a response but may not supply order facts itself. A deterministic local implementation remains available on missing credentials, provider failure or invalid generated claims.
+
+## Data model
+
+PostgreSQL is the system of record. Key entities:
+
+| Entity | Responsibility |
 |---|---|
-| Owning customer | Cancel PLACED |
-| Owning restaurant | Accept paid PLACED, mark ACCEPTED as READY, cancel PLACED or ACCEPTED |
-| Assigned rider | READY to PICKED_UP, then DELIVERED. Delivery releases the slot. |
-| Admin | Cancel PLACED, ACCEPTED or READY before pickup |
+| `User` | Identity, role, password hash, display name and isolated demo scope |
+| `Customer` / `Restaurant` / `Rider` | Role profiles and coordinates; riders also have capacity and active load |
+| `Order` | Status, dispatch state, total and references to customer/restaurant |
+| `OrderItem` | Order line items and integer unit prices |
+| `OrderStatusHistory` | Append-only status audit trail |
+| `IdempotencyRecord` | Composite user + operation + key replay record |
+| `Payment` / `PaymentEvent` | One payment per order and provider event replay ledger |
+| `DispatchOffer` | Rider/order offer, deadline, cycle and terminal state |
+| `Assignment` | Rider/order allocation, slot, capacity and batch metadata |
+| `OutboxEvent` | Dispatch/tracking publication records |
+| `SupportTurn` | Scoped support question, answer, topics and optional demo diagnostics |
+| `AdminOwner` / `AdminInvitation` / `OwnerSetup` | First owner and one-use email-bound administrator invitations |
 
-CANCELLED and DELIVERED are terminal. An admin can cancel READY before pickup, closing any pending offer and releasing any active assignment in the same transaction. Other actors retain the earlier cancellation limits. Paid cancellations preserve the payment record for manual refund reconciliation. New successful payments after cancellation are rejected and require provider reconciliation. There is no refund API. Role and ownership errors return 403, missing orders 404, invalid state or missing payment 409.
+There are partial indexes and custom migration checks for dispatch and tracking correctness. 13 migrations cover the initial schema and later account, support, demo scope and operations additions.
 
-Payment and transition transactions lock the order with SELECT FOR UPDATE before checking state. Rider writes additionally lock the active assignment. Creation and each transition insert history with actorId and an order.status_changed outbox row. READY also inserts dispatch.requested. Both messages reference order_id, status and history_id. The dispatch relay publishes jobs and the tracking relay publishes committed status and assignment invalidations.
+## Concurrency and correctness
 
-### Webhook replay policy
+### Offer acceptance
 
-POST /api/payments/webhook accepts uncompressed application/json up to 16 KiB. X-Signature must be t=<unix seconds>,v1=<64 hex digits>. Compute HMAC-SHA256 over the timestamp string, one dot and the original bytes. Verify before decoding JSON. Bad signatures, ages over 300 seconds and timestamps more than 30 seconds ahead return 401. Invalid bodies or types return 400.
+The transaction locks the order and rider row. The update that marks an offer ACCEPTED is conditional on current PENDING status and an unexpired deadline. A replay returns the original assignment, while a different rider cannot claim the same order. An independent assignment invariant and historical test audit detect duplicate or overlapping allocation.
 
-Only payment.succeeded is accepted. Under the order lock, insert the provider ID, payment reference and amount using the global primary key. On conflict compare the payment reference and amount. These identify the whole allowed payload because the type is fixed. A fresh identical retry returns 409 EVENT_REPLAY as required by the evaluation checklist. Providers should treat this as terminal. Changed data returns 409 EVENT_CONFLICT. A new ID for an already paid order returns 409 ALREADY_PAID. Amount mismatch or a non-payable order rolls back the attempted insert. Only a committed first success returns 200 and sets succeededAt. Acceptance is a separate restaurant action.
+### Capacity
 
-## Phase 3 rider location and presence
+Riders have `capacity` and `activeLoad`. Assignment creation increments load and delivery decrements it in PostgreSQL. Slot selection is performed under the rider lock. For batching, capacity is limited to two route stops and batch compatibility is rechecked before acceptance.
 
-An authenticated rider sends JSON with lat and lng to POST /api/riders/:id/location every five seconds. The path ID must match the JWT identity. Longitude accepts ±180 and latitude accepts ±85.05112878, the Redis GEO range. A successful update returns 200 with accepted=true. Redis failure returns 503 LOCATION_UNAVAILABLE, and discovery also reports an error. Clients can retry on the next ping.
+### Idempotency
 
-The optional sequence field is a nonnegative safe integer. While the latest-location hash exists, a sequenced rider must keep increasing it, including across a short reconnect. Equal, lower and unsequenced updates in that window return accepted=false without moving the rider, refreshing presence or publishing. When the hash expires, a reconnect can restart the sequence. Clients should discard queued pings across that boundary and send a fresh sample. For clients that omit sequence, arrival order determines the latest position. The server cannot distinguish a replay from a fresh sample for those clients.
+Order creation persists a request hash and response by actor, operation and key. Reusing a key with different input returns a conflict rather than a second order. Payment event IDs and payment amount checks are replay-safe. Offer reuse returns the existing assignment.
 
-| Redis name | Purpose |
-|---|---|
-| tomato:riders:geo | Sorted set of GEO coordinates by rider UUID |
-| tomato:riders:last-seen | Sorted set scored by Redis server time in Unix milliseconds |
-| tomato:riders:latest:<uuid> | Hash with lat, lng, last_seen_ms and optional sequence, expires 60 seconds after the last accepted ping |
-| tomato:riders:location | Internal Pub/Sub channel for accepted positions, with rider_id, lat, lng and last_seen_ms |
+### Dispatch timeout
 
-One Lua script serializes the sequence check, GEO and presence writes, hash update and publish. A Redis timeout leaves the outcome uncertain. Retrying with the same sequence is safe while the hash exists. A tracking consumer can match rider IDs to active deliveries using PostgreSQL assignments and keep the channel private. Pub/Sub is ephemeral and cannot replay missed updates.
+Offer expiration is database and worker guarded. The late accept path rechecks both the persisted offer state and PostgreSQL wall clock. Expiry creates dispatch work for the next candidate. The system does not claim exactly-once HTTP or LLM delivery.
 
-RiderLocations.nearest runs GEOSEARCH with ASC and WITHDIST. It keeps only riders whose hash exists and whose last-seen age is under 60 seconds, then applies the result limit so stale hits cannot hide live riders. It returns riderId and distanceKm. The default radius is RIDER_SEARCH_RADIUS_KM (3 km), with per-call overrides up to 50 km. The default limit is 50 and callers can request up to 500. PostgreSQL remains authoritative for assigning orders and checking capacity. Every ten seconds the API removes up to 500 expired members from both indexes in one script. This serialization protects a rider who reconnects during cleanup.
+## Location storage
 
-Each accepted ping takes one Redis round trip. GEO and last-seen writes are O(log N) for N indexed riders, with constant-size hash writes and Pub/Sub fan-out based on subscriber count. JWT authentication still reads the current user from PostgreSQL, and there is no per-ping database write. At five-second intervals 5,000 riders generate about 1,000 requests per second. This is an estimate. Spread client ping schedules and measure API, PostgreSQL auth and Redis latency at that load. Radius searches scan GEO candidates in the surrounding grid and cost more in dense regions or at large radii. Keep the configured radius local to limit Redis script time. Cleanup costs O(log N + B) to fetch a batch of B entries plus O(B log N) for removals. The deployment uses a standalone Redis instance with application-owned keys and the noeviction policy. Compose targets Redis 7.
+Redis stores the latest fix in a rider hash and GEO coordinates in a separate spatial index. A Lua script atomically updates the GEO member and latest-fix hash. An API prune tick removes riders that have not reported for 60 seconds. The index supports nearest-radius selection without storing every historical fix in PostgreSQL.
 
-## Phase 4 dispatch
+High-frequency position writes are transient; PostgreSQL remains authoritative for assignment and order correctness. Redis loss is protected through reevaluation and rider location outages; dispatch remains PostgreSQL-authoritative.
 
-Start the API and worker in separate processes. Phase 4 uses a dedicated BullMQ queue in Redis and leaves order state, offers and assignments in PostgreSQL.
+## Queue and worker
 
-### Offer and assignment transactions
+The dispatch worker polls a PostgreSQL outbox and BullMQ. READY jobs, expiry jobs and outbox jobs are reconciled or retried with bounded attempts. Queue publication and dispatch state are separate concerns: a process restart or failed relay can recover work from persisted database rows.
 
-- orders.ts record commits the READY transition and dispatch.requested outbox row together. The API returns without querying GEO.
-- dispatch.ts dispatchOrder reads GEO from the restaurant and walks candidates in distance order. It filters offline riders, skips riders already offered the order in the current cycle, then rechecks live presence and room under database locks. Confirmed assignments plus unexpired pending offers must be below capacity to create a new offer. Pending offers reserve an opportunity and do not increment activeLoad. Offer creation and the dispatch.expire outbox row commit together.
-- All dispatch mutations lock the order first. When changing rider capacity or reserving a pending offer, lock the rider next. Acceptance then updates the offer and inserts the assignment. Expiration and decline serialize under the order lock and update only the offer. Delivery and admin cancellation take the order lock before locking the rider and ending the assignment. No transaction needs two rider locks.
-- In acceptOffer, the conditional PENDING to ACCEPTED update checks clock_timestamp() after the lock waits and Redis presence probe. PostgreSQL transaction time would reflect the earlier transaction start. A late request can never accept a still-pending offer. A successful guarded update decides deadline eligibility. The assignment insert reserves capacity and the commit makes both visible. Expiration sees the committed offer state under the same order lock and cannot undo it.
-- The Assignment trigger conditionally increments activeLoad only below capacity. Ending or deleting an active assignment decrements it once. The rider_load_range check bounds the counter. The active_order index enforces one active rider per order. The active_slot index, slot CHECK and rider capacity foreign key cap the number of active assignments independently of the counter. The open_offer partial index allows one pending offer per order. The offer_closure check links PENDING to a null closedAt. Consequently there are no sibling pending offers to invalidate after acceptance.
-- A successful offer returns the same assignment on retry, even if the rider has since delivered or an admin has cancelled the order. Pickup advances the assigned order from READY, and delivery releases capacity. An admin can cancel a READY order before pickup, including after acceptance. Paid cancellations retain payment history for manual reconciliation.
-- Redis presence is checked inside the order and rider locks close to the guarded offer update. A rider can disconnect between the Redis probe and PostgreSQL commit. Redis errors fail acceptance closed, while SQL alone enforces assignment and capacity invariants.
+## Security and API contract
 
-### Queue, retry and recovery
+- JWT HS256, pinned issuer and eight-hour maximum age
+- Database role re-read on every authenticated request
+- Resource ownership checks for customer, restaurant, rider, order, tracking and support
+- Zod strict input validation
+- Helmet security headers
+- Same-origin account cookie checks and exact CORS origins
+- Trusted proxy CIDRs before reading forwarded addresses
+- Route-specific JSON and webhook body limits
+- HMAC verification over timestamp plus raw webhook bytes
+- HMAC timestamps and event replay protections
+- Redis-backed endpoint and credential throttles
+- Sanitized error codes and per-response request IDs
+- Evaluator actors and demo routes disabled unless explicitly enabled
 
-dispatch-queue.ts relayDispatch claims up to 100 unpublished dispatch outbox rows via FOR UPDATE SKIP LOCKED and polls every 400 ms. An outbox event's UUID determines its BullMQ job ID. Only after addBulk succeeds does the relay mark rows published. A crash between enqueue and acknowledgment leaves a retryable row, and DB state guards handle repeated execution regardless of queue deduplication. BullMQ job IDs are Redis identifiers and can be reused after a job is removed. See https://docs.bullmq.io/guide/jobs/job-ids.
+The eval actor hook returns the required unwrapped actor arrays and never exposes admin setup or invitations.
 
-The expiration job is delayed until the offer's 30-second database deadline. Expiration or decline writes a new dispatch request with a fresh event ID. A failed search advances the persisted cycle and schedules a retry after 2, 4, 8, 16 or 30 seconds, capped at 30 seconds. The next cycle can reconsider riders who were previously offered the order. Full riders whose capacity later clears and riders who reconnect can receive work again.
-
-reconcileDispatch runs every five seconds and scans up to 500 expired offers and 500 due orders with neither a pending offer nor an active assignment. It orders each batch by its due time, with UUID ties. It sends jobs with time-bucketed IDs so completed or failed jobs cannot block future recovery. This recovers missing jobs, jobs that exhausted their retries and queue data loss even when the original outbox row was acknowledged. The relay continues polling unpublished rows. BullMQ jobs use bounded retries and retained histories, and the database work remains idempotent under concurrent workers. Application-owned Redis keys use noeviction. Use a dedicated queue Redis database or instance for each environment.
-
-## Phase 5 tracking and ETA
-
-GET /api/orders/:id/track accepts the standard Authorization Bearer header over HTTPS. Browsers open the same-origin stream using fetch and an AbortController. The API authorizes the owning customer, owning restaurant, actively assigned rider or admin. It rechecks participant access on each refreshed state and ends the stream at JWT expiry. An old rider connection stops receiving updates when the assignment ends.
-
-SSE fits because tracking is a stream of server updates to the customer. Rider pings and order actions already use ordinary HTTP requests. Fetch supports header authentication and consumes the SSE frames over HTTP. Clients reconnect with a new authenticated request and replace their view with its initial snapshot. The server does not offer event history or Last-Event-ID replay.
-
-tracking-events.ts relays committed order.status_changed and dispatch.assigned events from the PostgreSQL outbox to the private tomato:tracking:changed channel. It acknowledges events after Redis publish. A retry can publish the same invalidation twice. tracking.ts refreshes the current PostgreSQL view, so duplicated or reordered invalidations do not apply an obsolete event payload. Rider pings already publish to tomato:riders:location. Each API process shares one subscriber connection across its local viewers. Any API instance can receive both channels and fan out updates to its own streams.
-
-The hub subscribes before reading and registers the watched order before loading a repeatable-read PostgreSQL snapshot. Invalidation during the read marks it dirty and causes a reread. The hub registers the current rider before fetching the latest location hash and merges any matching pings that arrive during that read. Every event carries a full view. Several business changes can be coalesced in one frame. Only the current assignment routes location updates to the order. The hub removes that route when it observes assignment end and uses a 30-second authoritative refresh to repair missed invalidations. This is eventually consistent across PostgreSQL and Redis. The bounded delay from mutation to invalidation means an API instance can briefly hold its previous assignment view. Pub/Sub subscription loss closes streams so clients recover with fresh snapshots.
-
-### Wire contract
-
-The first event is snapshot. Subsequent named events are status, assignment, location and eta. Each carries order id, status, total in paise, rider_id, rider_location, eta, observed_at_ms, status_at_ms and version. Location includes lat, lng and last_seen_ms when fresh. Version includes history_id, assignment_id and location_at_ms. These identify the components in a snapshot and are not a global event sequence. ETA carries state, seconds and estimated_at_ms, the fix timestamp used by the estimate. State can be estimated, unavailable, stale or delivered. A delivered order has zero remaining seconds. A stale position is removed from the view and has no numeric ETA.
-
-Heartbeat comments go out every 15 seconds. The API sends text/event-stream, Cache-Control no-store and no-transform, and X-Accel-Buffering no. Disable proxy buffering and response compression for the route and use an idle timeout comfortably above 15 seconds, such as 60 seconds. Disconnects and token expiry release local listeners. Empty orders leave the rider index. Redis subscriptions are process-scoped and close with the hub. Slow clients are disconnected when the HTTP stream signals backpressure, and a process admits up to 1,000 streams or in-flight handshakes.
-
-### ETA calculation
-
-eta.ts computes Haversine distance in kilometres. Before pickup, the remaining route includes rider to restaurant and restaurant to customer. After pickup, it includes rider to customer only. The API multiplies the total by ETA_ROAD_FACTOR (default 1.25), divides by ETA_AVERAGE_SPEED_KMH (default 22) and rounds up to seconds. Estimates require a known rider position less than 60 seconds old. API and Redis hosts should synchronize clocks. This estimate does not account for actual roads, traffic, preparation or pickup wait, rider stops, or competing orders. It estimates duration from the last fix rather than continuously counting down. One accepted ping fans out from memory to locally watched orders assigned to that rider, without a PostgreSQL query per location ping or per connected customer.
-## Phase 6 support and delay classification
-
-POST /api/support/ask accepts order_id and question (up to 500 characters). Only customers may ask about their own orders. Admins can read GET /api/admin/orders/:id/delay. The support response includes mode (native or fallback), intent, answer and actual evidence. Fallback also gives a bounded reason code for a disabled or failed provider.
-
-support-provider.ts uses the native Chat Completions function tool protocol. SUPPORT_PROVIDER pins Gemini, Groq or OpenAI. Gemini uses the same validated read_order_facts bundle as Groq. The first request requires a function call. The second returns the opaque function-call signature to Google and requests an answer under a strict JSON schema. The default Gemini 3.1 Flash-Lite model uses minimal reasoning. When a draft fails validation, the API permits one additional generation with the original tool results and deadline. It sends neither the rejected draft nor new tools. The final response still goes through the factual checks and a fresh order read. Questions about why an order has not been delivered require delay evidence even if the model requests only status. Explicit tracking and delay checks require all relevant evidence even if the provider selects only the order stage. An explicit provider with no matching key uses local records. Auto mode checks GROQ_API_KEY, then OPENAI_API_KEY, then custom settings. OpenAI uses its official endpoint with store disabled, strict function arguments and structured answer selection. The default provider time budget is 12 seconds. OPENAI_MODEL defaults to gpt-4.1-mini. Groq defaults to openai/gpt-oss-120b at the Groq Chat Completions endpoint. The first request requires a single read_order_facts function call. Its order ID and one to four requested topics are validated and expanded into deduplicated reads, each authorized again. A second request runs in JSON mode without tools. Only validated answer selections backed by those reads can reach the customer. The app never retries a failed question against another provider. See [Groq tool calling](https://console.groq.com/docs/tool-use/overview). HTTPS is required for remote endpoints. Local HTTP is accepted for test providers. After authorization, the API sends the question, selected order ID, current stage, creation, payment and assignment timestamps, timeline, up to three prior question and reply pairs for that order, and minimized tool results. Questions and past replies are untrusted conversational context. A single PostgreSQL SupportTurn insert stores the question, final answer, topics, source, fallback detail and timestamp before responding. It holds no transaction during provider requests. For scoped demo identities only, demoDetails stores a provider label, the unique completed read tools used for the final answer, and elapsed server milliseconds from support processing start until just before storage. Rejected provider reads are cleared before fallback. The API checks the actor scope again when serving saved details. Registered accounts receive no demo_details field. Evaluation actors also have a scoped identity, but the web control appears only inside a full demo workspace. The order foreign key determines ownership and cascades deletion. GET /api/orders/{id}/support checks the authenticated customer and returns the newest 30 exchanges in chronological order. Pass next_before as before to retrieve an older page. The (orderId, id) index supports both pagination and recent context. Redis is no longer required for message storage. Demo keys still govern workspace access independently of storage. A short recheck such as “What about now?” inherits the most recent nonempty topics in that history. Every answer requires fresh authorized reads. Previous values are never accepted as current facts. It does not send credentials from the user request, customer profiles, addresses or exact coordinates. Invalid tool calls and provider error details never reach the customer. Wire protocol reference [OpenAI function calling guide](https://developers.openai.com/api/docs/guides/function-calling).
-
-The provider can select only the defined read-only tools. Each tool validates its argument shape and the single requested order ID, uses the server-authenticated caller, and scopes its fresh read to that caller's order. Gemini gets structured read_order_facts results including stage, payment, assignment and topic-specific data. travel_minutes is computed from a fresh estimated ETA, otherwise null. Gemini authors the complete plain-text answer. support-conversation.ts checks response shape, numerical estimates, common contradictions and sensitive content without rewriting the answer. These English heuristics can miss unsupported phrasing or reject valid wording. Conversation-only turns still check authorization. Other providers select a safe opening, primary topic and up to three additional topics in answer order. The server requires every corresponding tool and rechecks stage, rider and payment after inference. The same API handles scoped demo tokens and authenticated account cookies. The API exposes a sanitized fallback_detail without upstream errors or credentials. The provider is limited to four responses, twelve tool calls and one configurable time budget across provider requests. It rejects redirects, oversized responses, malformed tool arguments and duplicate call IDs. If a provider fails, the API discards partial evidence and runs the selected fallback intent through the same authorized tools.
-
-| Delay code | Evidence used |
-|---|---|
-| PAYMENT_PENDING | Pending payment record and order age past DELAY_PAYMENT_SECONDS |
-| RESTAURANT_PREPARATION_DELAY | ACCEPTED history timestamp past DELAY_PREPARATION_SECONDS |
-| NO_AVAILABLE_RIDER | READY past DELAY_ASSIGNMENT_SECONDS, with no online nearby rider in scope with room and no current actionable reservation |
-| RIDER_ASSIGNMENT_DELAY | READY past DELAY_ASSIGNMENT_SECONDS, with measured rider supply or an active nearby offer awaiting confirmation |
-| RIDER_PICKUP_DELAY | Active assignment with fresh presence and assignment age past DELAY_PICKUP_SECONDS |
-| RIDER_OFFLINE | Active assignment with no fresh Redis fix |
-| DELIVERY_DELAY | Fresh rider presence and PICKED_UP history past DELAY_DELIVERY_SECONDS |
-| ON_TRACK | Measured stage within its threshold, or delivered with no active delay |
-| UNKNOWN | Missing or inconsistent timestamps, unavailable Redis evidence, cancellation, or ambiguous paid orders awaiting acceptance |
-
-Delay output reports observations and thresholds, not inferred traffic or weather. Redis supply and PostgreSQL capacity are separate point-in-time reads. Support classification is informational and cannot reserve capacity.
-
-## Phase 7 workspaces and evaluation mode
-
-The React app uses Router, TanStack Query, local shadcn-style controls, Leaflet with OpenStreetMap and Recharts. The map and chart code load as separate chunks. API calls and streaming fetch are centralized in apps/web/src/api.ts. Tokens live in React memory and are cleared on exit or reload. The UI scopes polling by role, loops reconnects with backoff for tracking, and stops geolocation or simulation work on teardown. The offer countdown uses the server expiration and reported server time, while acceptance always reaches PostgreSQL for its deadline check.
-
-GET /api/workspace returns the latest 50 authorized orders and role-specific details. Customers can browse up to 100 authorized restaurant profiles. GET /api/operations returns status and offer counts, active assignments, pending dispatch counts, service and worker observations, a fleet view capped at 1,000 riders, and recent events and dispatch latency sampled from up to 60 recent orders. Demo viewers receive only their scope, with global worker queue counts withheld. Live admins can see the worker's five-second queue sample in Redis until it expires after 15 seconds. The chart and metric cards render these measurements directly.
-
-With ENABLE_EVAL_HOOKS enabled, POST /api/demo/session uses the same actor provisioning service as the evaluator. The database migration adds a per-session UUID scope to each demo identity. Customer order creation requires the kitchen's scope to match, dispatch excludes riders from other scopes and demo Operations requires a customer token for that scope. No admin token is issued by demo provisioning. Mock payment requires an authenticated owner in a demo scope, computes the amount from the order, signs a server-side event, and passes it through the same signature verifier and payment transaction. Demo sessions use persistent fixtures with expiring JWTs and are intended for an isolated evaluation instance. Actor data is not automatically purged.
-
-Kitchens lack menu and display-name fields in the current backend, so demo kitchens have numbered labels and the checkout accepts mock line prices. Real commercial payments require a trusted catalog and payment provider. Queue and map sections identify unavailable observations. Basemap tiles are external and may be unavailable even when API tracking works.
-
-## Phase 9 rate limits and dispatch policies
-
-Rate limits use a Redis Lua fixed window. Checking and incrementing all keys for a request happens atomically, and keys expire after 60 seconds. Responses use HTTP 429 with the existing RATE_LIMITED error envelope and a Retry-After header in seconds. Actor quotas key off the authenticated identity. Public and failed-auth quotas use a hashed source address. Trusted proxy CIDRs are opt-in. An untrusted forwarded header does not choose the client's quota. [HTTP 429](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/429) · [Express trusted proxies](https://expressjs.com/en/guide/behind-proxies/)
-
-| Operation | Requests per 60 seconds |
-|---|---:|
-| Failed authentication, per source | 60 |
-| Order creation, per actor | 30, or 400 when the evaluation hooks are enabled |
-| Rider locations, per actor | 60 |
-| Offer accept and decline, combined per actor | 60 |
-| AI support, per actor | 15 |
-| Public actor provisioning and demo provisioning | Each has 10 per source and 60 across the Redis namespace |
-
-Five-second location pings normally use 12 requests per minute. Redis failure returns 503 for metered operations, and invalid authentication still fails if its limiter is unavailable. The evaluator's JSON contract and anonymous access are preserved. The evaluation flag is intended for an isolated staging environment. Fixed windows can permit bursts across a boundary. At a public edge, network-level protection and lifecycle cleanup for generated demo actors are still useful.
+## Bonus features
 
 ### Route batching
 
-With ENABLE_ROUTE_BATCHING enabled, one pending offer per rider is allowed. The effective maximum active route size is two and the rider's own capacity can lower that bound. The nearest eligible rider remains first in GEO order. An available rider with one active order becomes eligible for a second only if its route passes all configured distance and delay checks. The worker evaluates at offer time and the API rechecks under the same order-then-rider locking protocol at acceptance. A changed, incompatible route cancels its offer and schedules another attempt.
+When route batching is enabled, a second order can join a rider's active route only if the added distance and anchor delay stay within configured limits. The batch acceptance rechecks route compatibility. Batch state is recorded on `Assignment`.
 
-The first assignment is the route anchor. If still READY, the planned route first visits its restaurant. The shared path then collects the second order, drops off the anchor, and drops off the second order. Evaluation compares actual Haversine legs. Anchor delay is the difference between reaching the anchor drop directly and via the second pickup, adjusted by configured road factor and speed. Added distance includes the second drop after the anchor. Defaults cap added distance at 3 km, excess over serving the second order alone at 0.7 km and anchor delay at 120 seconds. These are straight-line approximations. Individual customer tracking still uses the single-order ETA estimate. The stored batch delay is a compatibility bound rather than a live traffic estimate.
+### Surge dispatch
 
-The secondary assignment persists its anchor and scored distance and delay. Its pickup waits for anchor pickup, and its delivery waits until the anchor is released. If the anchor finishes first, the rider can continue the secondary order alone. Pickup, release, and batch scoring serialize on the rider row. The original unique active order and slot constraints still enforce uniqueness and capacity. The workspace shows the rider which stop is blocked without disclosing the related order to another customer.
+When enabled and sufficient READY demand exists, dispatch waits briefly for pressure and expands the search radius. Supply, age and an upper radius bound remain enforced.
 
-### Surge fallback
+### Rate limiting
 
-With ENABLE_SURGE_DISPATCH enabled, the worker first tries the original radius and its normal nearest-eligible ordering. Expansion is considered only when that search yields no usable rider. The order must have waited READY for at least SURGE_WAIT_SECONDS (15 by default). The local demand count includes same-scope READY orders without active assignments or unexpired offers inside the original radius. Supply sums free slots for geospatially online riders in that scope after confirmed assignments and pending reservations. Route compatibility can make actual supply lower than this estimate. Expansion requires at least SURGE_MIN_READY (3 by default) pending orders and demand at least twice the larger of one or available slots. The expanded radius is the original radius times SURGE_RADIUS_MULTIPLIER (1.6 by default), capped at 50 km. The closest eligible candidate in the widened area is still chosen.
+Redis Lua-backed quotas provide atomic endpoint limits and `Retry-After` responses. Credential, provisioning and mutation stores fail closed when Redis is unavailable. PostgreSQL mutations remain independent of Redis quotas.
 
-The wider query trades additional pickup travel and database work for a chance to use more supply in an aged queue. It does not change payment, order priority, rider capacity or deadline enforcement. Location and capacity samples can change during selection. The transaction rechecks eligibility and capacity under locks. Flags for batching and surge default off for staged rollout and should match between API and worker.
+## Trade-offs
 
-## Persistent accounts and evaluation scopes
+| Decision | Benefit | Cost / limitation |
+|---|---|---|
+| PostgreSQL for correctness | Atomic locks, durable replay and auditable assignment history | Hot dispatch and location reads depend on database/Redis tuning |
+| Redis GEO for rider presence | Fast high-frequency location writes and nearest-rider lookup | Redis is transient and requires pruning/recovery policy |
+| Separate worker | HTTP stays thin and dispatch can retry independently | Queue and database are eventually coordinated, not exactly once |
+| BullMQ plus PostgreSQL outbox | Recoverable dispatch and bounded jobs | Additional relay and reconciliation latency |
+| SSE | Simple browser reconnection and broad HTTP compatibility | One stream per viewer and proxy buffering must be configured |
+| Signed timestamped webhook | Rejects forged bytes and replayed provider events | Clock skew must remain bounded; tests control timestamp windows |
+| Optional LLM | Conversational support without replacing factual records | Provider availability/latency, and wording quality may vary |
+| Demo scopes | Test fixtures remain separate from persistent accounts | More join and scope filters in Redis/PostgreSQL paths |
+| Integer currency | Avoids floating-point totals and HMAC amount ambiguity | Requires explicit minor-unit conventions in clients |
 
-The existing `User.demoScope` UUID is the server-owned data boundary. The migration `202612250007_accounts` reserves one scope for persistent accounts, adds nullable email, bcrypt hash and display name columns, adds a unique email index and originally blocked ADMIN records in the reserved scope. Migration `202612260008_invited_admin` permits complete admin profiles. Migration 011 adds a singleton AdminOwner and email-indexed AdminInvitation. GET /api/admin/registration reports whether owner setup remains. Migration 012 adds the singleton OwnerSetup record. The first configured API startup stores a salted Argon2id hash in PostgreSQL. POST /api/admin/register verifies that hash and conditionally clears it, records use and creates the owner and account in one transaction. A rollback leaves the code valid. The retained row prevents reinitialization. PostgreSQL rejects competing owners and rolls back the losing registration. POST /api/admin/invitations requires the authenticated account owner and password confirmation. The API returns a 32-byte random code once and stores only its digest, owner, intended email, expiry and use time. Reissuing replaces the previous code. Registration claims an unexpired, unused digest for the matching email and creates the user in one transaction. Failed inserts roll back the claim. The former signed invitation format is rejected. General registration and evaluation provisioning still reject ADMIN. Admin login uses the existing account session. Operations, order access, delay evidence and tracking enforce the authenticated admin's scope. Existing users keep their original scope. Legacy users whose scope is null continue to use the legacy namespace. Every new evaluator hook call and UI demo gets a new scope UUID, with the same public actor response.
+## Scaling notes
 
-Registration validates and lowercases email, validates the role and coordinates and creates the user and its role profile together. Login checks the registered role, compares a bcrypt cost-12 hash and sets an eight-hour JWT in an HttpOnly, SameSite=Strict cookie. On HTTPS and in production mode the cookie is Secure. Browser cookie requests with an explicit Origin must match the public origin. Evaluation sessions still authenticate with Bearer JWTs. The API verifies the JWT, reloads the user and uses the role and scope in PostgreSQL. An evaluation JWT cannot authenticate via the account cookie. Browser reload restores the current account session, while sign-out clears the cookie. The JWT remains valid until its normal expiry if copied before logout.
+The API and worker should scale with separate replicas and Redis/PostgreSQL capacity. PostgreSQL pool size must account for API replicas, worker replicas and database limits. Redis offers transient GEO/presence/quota; it is not an order database. The current worker relay and reconciliation intervals add latency under load. SSE fan-out and external proxy behavior were not production-deployment tested.
 
-Order visibility is based on the existing customer, kitchen and assignment ownership. Checkout additionally requires a restaurant in the customer's scope. Dispatch resolves the canonical scope from PostgreSQL before GEO discovery and checks eligible rider ownership again on acceptance. New outbox events and BullMQ jobs carry the scope where applicable, and the worker checks the scope against the referenced database record. Recovery derives it from the persisted order owner. Existing unscoped jobs remain readable. Queues and infrastructure are shared, so scope isolation protects data access but does not reserve per-workspace worker capacity. Capacity, slot constraints, offer deadlines and retries use the same production logic for all workspaces.
-
-Scoped Redis keys prefix the existing GEO, last-seen and latest-location keys with `tomato:scope:<uuid>:`. Latest hashes expire at 60 seconds. Scoped GEO and last-seen indexes expire after 180 seconds of inactivity, remove a bounded number of stale members on writes and exclude expired positions on reads. Legacy null-scope indexes retain the existing periodic cleanup. The worker derives the scope for tracking publications and the API checks Pub/Sub topics against the subscribed order. SSE and support still perform participant or customer authorization, and resolve live location only inside that scope. Demo Operations only reads its scope and omits infrastructure-wide metrics.
-
-The evaluation webhook keeps the exact signed byte contract. A trusted evaluation sender can submit payment events for evaluation orders. An account order requires the authenticated, owner-scoped mock route while that feature is enabled. That route builds a signed server-side event and calls the same verifier and transaction as the webhook. Signed evaluation events cannot write account payments. No persistent account profile or browser bundle receives the signing secret.
-
-## Guided Live Demo
-
-Each stage has separate introductory and follow-up lines. The player waits for the target panel, narrates the introduction, runs the authorized action and refreshes the dashboard before explaining the result. The default voice uses one HTML audio element per run. The player waits for the actual end of each MP3, then pauses briefly before the next cue. Muted lines and browser fallback at standard speed use 410 milliseconds per word with a 3.2-second minimum, allowing additional time for browser speech. A bounded timeout allows playback to continue if speech stalls. Paused time is excluded from the reading and speech budgets. The speed selector scales presentation time, changes the current recording's playback rate with pitch preservation and adjusts subsequent browser utterances. Server deadlines use wall-clock time.
-
-The pointer follows the target element and scrolls it into view before showing a click. The underlying driver issues requests once per intended action, including the explicit checkout retry. The visual effect sends no DOM clicks. Highlights move to the corresponding dashboard result after refresh. Reduced motion disables smooth travel and click animation. Finishing the last stage removes the player, captions and highlights and leaves the customer's actual order visible. The same abort signal stops narration and releases media resources on stop, restart or unmount.
-
-### Voice assets
-
-The 44 fixed lines in `apps/web/src/guided.ts` are mapped by exact caption text in `apps/web/src/narration.json`. Each identifier points to a same-origin MP3 under `apps/web/public/narration`. They were rendered offline at 24 kHz with [Resemble AI Chatterbox Turbo ONNX](https://huggingface.co/ResembleAI/chatterbox-turbo-ONNX/tree/d21799bd0354adb85e348b8a0442a8405110a2cf) using CPU Q4 inference and the synthetic [Heart reference](https://huggingface.co/hexgrad/Kokoro-82M/blob/main/samples/af_heart_1.wav). Only the generated guide lines ship. Customer data, actor keys, provider replies and live metrics never enter synthesis. Update the clip and manifest with any script change. The frontend test verifies line coverage and MP3 headers.
-
-If a file is absent, blocked or stalls before it starts, the player can use browser speech or captions for that line and retries the recorded voice on the next line. A partial recording is never replayed by another voice. The script can use sentence captions throughout and browser word boundaries when available.
-
-The React player runs an explicit twelve-stage orchestration in `apps/web/src/guided.ts`. It creates a fresh workspace, uses one key for both checkout attempts, waits for verified payment and invokes ordinary status APIs. Dispatch comes from the worker. The player polls three real rider workspace boards for an unexpired offer, using server time, and asks the backend to accept it. Pausing stops stage progression and speech while server deadlines and simulated presence continue. On resume the player discovers the current actionable offer, including an offer reissued after expiry.
-
-The tracking stage uses authorized SSE and confirms both changed coordinates and a changed ETA. Support calls the existing grounded endpoint and renders its actual response and provider mode. Completion checks the persisted status timeline, operational delivery count and released rider capacity. Abort signals stop automation, local timers and the stream on stop, restart or departure. A write already committed by the server stays committed. Starting over allocates a new workspace.
-
-Demo Operations uses `/workspace/operations`. Vite deduplicates React for the lazy chart, and a chart error boundary can show the same counts as text while the guide continues. For fallback, Speech Synthesis prefers natural or enhanced English voices when available. Subtitles follow the current stage and highlight the current word when the speech engine supplies a boundary. When speech or boundary events are unavailable, the player advances through the sentences using its presentation timing. Narration and presentation speed are adjustable. Browser voices, map tiles, GPS access and ETA accuracy depend on their respective environments.
-
-
-
-### Owner access and order activity
-
-GET /api/admin/invitations returns only the authenticated owner's records. POST /api/admin/invitations/{id}/remove verifies the owner password. Reissuing rotates the invitation ID. Conditional deletion checks that ID, owner and redemption state. For redeemed invitations the same transaction requires the matching production admin UUID and email and excludes the owner. A mismatch rolls back with 409. Auth checks account existence on subsequent requests. Redis signals open tracking streams after commit and the heartbeat rechecks active admin identities.
-
-GET /api/operations/activity uses the operations scope and a PostgreSQL repeatable-read page. Order creation, payment confirmation, assignment and status transitions maintain activityAt within their write transactions. Indexes cover (activityAt,id) and (status,activityAt,id). Prefix search uses UUID bounds. Each read requests eleven rows and emits up to ten with a timestamp and UUID cursor. The cursor breaks timestamp ties but does not freeze the dataset across requests. The legacy operations response retains its event sample for compatibility.
-
-### Demo simulation execution
-
-The lab router is mounted only with evaluation hooks enabled. It requires the customer bearer token of a launched or restored workspace and a server-side membership entry. Registration cookies, admins, other roles and raw evaluator actors have no access. Streams use Authorization headers. Commands require the active run UUID and matching workspace state. There is no public arbitrary URL, command, credential, SQL or webhook signing interface.
-
-A separate BullMQ queue in the worker runs one bounded scenario suite. A renewable Redis lease serializes runs across instances. Commands and progress snapshots are transient. SSE publishes complete snapshots, and the frontend polls if disconnected. An expired lease marks unfinished work interrupted. A stopped job cannot overwrite a newer job's state. Jobs are never rerun automatically after a stall. The latest report has a one-hour TTL. Scope-specific bonus flags expire and cannot override registered accounts.
-
-Micro scenarios provision independent fixture actors with the same actor service. The shared load and adversarial simulator uses the real evaluation hook. Checkout, signing, acceptance, delivery and support exercise the HTTP surface. The worker samples order and assignment state, pipelines rider reads, and produces scoped reports. Load mode polls offers every two seconds and sends location pings every five seconds. The final simulator audit uses a read-only PostgreSQL transaction. Cleanup deletes the private fixture rows in dependency order after the stage, with a Redis retry schedule for interrupted work. Loss of Redis can strand fixtures, so use disposable evaluation infrastructure. Logical scope isolation does not isolate CPU, database or provider quotas.
+Measured load and bottlenecks are recorded in [docs/PERFORMANCE.md](docs/PERFORMANCE.md). The strongest local evidence is 300 orders with 100 riders, zero duplicate assignments and zero capacity violations. Tail latency and last-delivery timing are environment-specific and do not establish a production SLA.
