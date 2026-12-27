@@ -1,0 +1,20 @@
+# Phase 9 hardening review
+
+| Area | Verified control or deployment setting |
+|---|---|
+| JWT security | Bearer tokens are size-bounded, pinned to HS256 and the Tomato Live issuer, and checked for expiration and maximum age. Authorization re-reads the current database role. Existing tokens remain interoperable. Use a distinct random secret per environment and a deliberate rotation plan. [JWT best current practice](https://www.rfc-editor.org/rfc/rfc8725.html) |
+| Resource ownership | Existing customer, restaurant, rider, tracking and support checks remain in place. Rate keys use the authenticated actor. Route relationships are shown only in the assigned rider's workspace. Metrics require an administrator token. |
+| CORS and proxies | Same-origin requests work without an allowlist. Cross-origin requests require an exact configured origin. Forwarded client addresses are accepted only from configured proxy CIDRs. Keep the API behind the trusted proxy and have it replace incoming forwarding headers. [Express proxy guide](https://expressjs.com/en/guide/behind-proxies/) |
+| Headers and request bounds | Helmet applies security headers. SSE disables proxy buffering and transformation. The server bounds header and request reception time. JSON and raw webhook body limits remain route-specific. TLS terminates at the deployment ingress. |
+| SQL | New queries use parameterized Prisma templates. User-supplied identifiers stay in query parameters and do not become SQL. Transactions still serialize order ownership and rider capacity. |
+| Webhook replay | The raw request signature is checked before parsing. The timestamp window, unique provider event ID and atomic payment write remain unchanged. |
+| Secret exposure | Provider, webhook and JWT keys stay in server environment variables. Logs omit bodies, query strings, headers, raw IPs and user or order IDs. The evaluator webhook secret is a published fixture intended only for scoped evaluation. |
+| Redis failure | Protected mutation and provisioning routes fail closed with 503 when their rate quota cannot be checked. Invalid authentication returns 401 when its quota store is down. Orders and assignments remain PostgreSQL-authoritative. Worker retries and outbox recovery remain in place. |
+| PostgreSQL pooling | API and worker each reuse one Prisma client. A deployer can set connection_limit and pool_timeout in DATABASE_URL based on the sum of replicas, eight worker jobs per process and database connection capacity. This phase did not tune pool size. |
+| Shutdown and SSE | The API closes its tracking hub and drains HTTP before disconnecting dependencies. The worker stops relay and reconciliation polling and drains jobs. Both have a 20-second process deadline. Existing SSE heartbeat, cleanup, and snapshot-on-reconnect tests remain. A production service manager still needs a matching signal grace period. |
+| AI prompt injection | Server identity, scoped tools, strict argument schemas, limited iterations and deterministic output formatting remain enforced. No live LLM credentials were available for verification. |
+| Eval hook isolation | Both public provisioning routes require ENABLE_EVAL_HOOKS and have separate address and global quotas. Demo session data is scoped, and neither hook supplies admin access. Deploy evaluator hooks only in an isolated environment with their own database and Redis queue. |
+| Observability | Structured API and worker logs identify known events. Admin metrics are per-process and use Express route templates with bounded methods and status classes. The worker queue sample expires. Watch API readiness and worker health separately. |
+
+The route-batching and surge flags are independent and off by default, so a rollout can enable them separately. Rate limiting and security controls apply in both modes. Compose with its target service versions, deployed HTTPS/SSE ingress and production signal handling remain pending. This review covers the requested application controls and local verification rather than a production security certification.
+

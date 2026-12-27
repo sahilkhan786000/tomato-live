@@ -1,0 +1,226 @@
+{
+  "beganAt": "2026-12-25T13:14:10.897Z",
+  "endedAt": "2026-12-25T13:14:59.072Z",
+  "environment": {
+    "os": "win32",
+    "release": "10.0.22631",
+    "arch": "x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "logicalProcessors": 12,
+    "totalMemoryBytes": 8245329920,
+    "node": "v22.23.5"
+  },
+  "target": "http://127.0.0.1:39179",
+  "configuration": {
+    "mode": "adversarial",
+    "orders": 4,
+    "riders": 1,
+    "restaurants": 2,
+    "customers": 4,
+    "concurrency": 32,
+    "seed": 42,
+    "arrivalSeconds": 0,
+    "drainSeconds": 100,
+    "pingSeconds": 5,
+    "offerPollSeconds": 1.25
+  },
+  "eventLoopGaps": [],
+  "api": {
+    "requests": 128,
+    "requestWindowSeconds": 48.081,
+    "requestsPerSecond": 2.66,
+    "latencyMs": {
+      "samples": 128,
+      "p50": 12.84,
+      "p95": 141.93,
+      "p99": 166.19
+    },
+    "clientQueueMs": {
+      "samples": 128,
+      "p50": 0.01,
+      "p95": 2.35,
+      "p99": 3.35
+    },
+    "unexpectedFailures": 0,
+    "expectedBusinessRejections": 15,
+    "paymentErrors": 0,
+    "unexpectedByRoute": {},
+    "expectedByRoute": {
+      "orders.accepted 409 INVALID_TRANSITION": 7,
+      "orders.delivered 403 FORBIDDEN": 7,
+      "riders.accept 409 OFFER_CLOSED": 1
+    },
+    "byRoute": {
+      "eval.actors": {
+        "requests": 1,
+        "latencyMs": {
+          "samples": 1,
+          "p50": 84.23,
+          "p95": 84.23,
+          "p99": 84.23
+        }
+      },
+      "orders.accepted": {
+        "requests": 11,
+        "latencyMs": {
+          "samples": 11,
+          "p50": 124.78,
+          "p95": 166.19,
+          "p99": 166.19
+        }
+      },
+      "orders.create": {
+        "requests": 4,
+        "latencyMs": {
+          "samples": 4,
+          "p50": 32.26,
+          "p95": 152.43,
+          "p99": 152.43
+        }
+      },
+      "orders.delivered": {
+        "requests": 11,
+        "latencyMs": {
+          "samples": 11,
+          "p50": 43.7,
+          "p95": 64.94,
+          "p99": 64.94
+        }
+      },
+      "orders.picked_up": {
+        "requests": 4,
+        "latencyMs": {
+          "samples": 4,
+          "p50": 21.35,
+          "p95": 25.54,
+          "p99": 25.54
+        }
+      },
+      "orders.ready": {
+        "requests": 4,
+        "latencyMs": {
+          "samples": 4,
+          "p50": 33.54,
+          "p95": 52.6,
+          "p99": 52.6
+        }
+      },
+      "payments.webhook": {
+        "requests": 4,
+        "latencyMs": {
+          "samples": 4,
+          "p50": 15.25,
+          "p95": 122.94,
+          "p99": 122.94
+        }
+      },
+      "riders.accept": {
+        "requests": 17,
+        "latencyMs": {
+          "samples": 17,
+          "p50": 82.23,
+          "p95": 168.34,
+          "p99": 168.34
+        }
+      },
+      "riders.location": {
+        "requests": 10,
+        "latencyMs": {
+          "samples": 10,
+          "p50": 10.51,
+          "p95": 23.91,
+          "p99": 23.91
+        }
+      },
+      "riders.offers": {
+        "requests": 61,
+        "latencyMs": {
+          "samples": 61,
+          "p50": 10.01,
+          "p95": 15.73,
+          "p99": 24.77
+        }
+      },
+      "workspace.offer_deadline": {
+        "requests": 1,
+        "latencyMs": {
+          "samples": 1,
+          "p50": 35.92,
+          "p95": 35.92,
+          "p99": 35.92
+        }
+      }
+    }
+  },
+  "flowErrors": [],
+  "flowErrorCount": 0,
+  "lifecycle": {
+    "creationWindowSeconds": 33.084,
+    "readyPipelineSeconds": 33.189,
+    "generated": 4,
+    "ready": 4,
+    "generatedWithin120Seconds": 4,
+    "deliveredWithin120Seconds": 4,
+    "deliveredByClient": 4,
+    "lastDeliverySeconds": 47.983,
+    "assignmentSuccessPercent": 100
+  },
+  "adversarialChecks": {
+    "lateAcceptance": {
+      "status": 409,
+      "code": "OFFER_CLOSED",
+      "millisecondsAfterDeadline": 276
+    },
+    "conflictingRestaurantTransitions": {
+      "attempts": 8,
+      "successfulTransitions": 1
+    },
+    "duplicateOfferAcceptance": {
+      "attempts": 12,
+      "distinctAssignments": 1
+    },
+    "capacityContention": {
+      "readyContenders": 3,
+      "actionableExtraOffers": 0,
+      "fullRiderPolls": 8,
+      "replayPreservedAssignment": true
+    },
+    "duplicateDelivery": {
+      "attempts": 8,
+      "successfulTransitions": 1
+    }
+  },
+  "audit": {
+    "engine": "PostgreSQL 19.0 on x86_64-windows, compiled by msvc-19.44.35230, 64-bit",
+    "found": 4,
+    "paid": 4,
+    "assigned": 4,
+    "delivered": 4,
+    "expiredOffers": 1,
+    "pendingOffers": 0,
+    "duplicateAssignmentOrders": 0,
+    "batchedAssignments": 1,
+    "invalidBatchLinks": 0,
+    "global": {
+      "duplicateActiveOrders": 0,
+      "capacityViolations": 0,
+      "negativeLoads": 0,
+      "loadMismatches": 0,
+      "outOfRangeSlots": 0
+    },
+    "historical": {
+      "checkedRiders": 1,
+      "peakConcurrentLoad": 2,
+      "overCapacityRiders": 0,
+      "negativeIntervalRiders": 0,
+      "invalidIntervals": 0
+    },
+    "negativeDispatchSamples": 0,
+    "readyToFirstOfferMs": {
+      "samples": 4,
+      "p50": 358,
+      "p95": 14421,
+      "p99": 14421
+    }
+  }
+}

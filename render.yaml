@@ -1,0 +1,32 @@
+# Isolated assignment deployment using existing Render Postgres and Key Value.
+services:
+  - type: web
+    name: tomato-live
+    runtime: node
+    plan: free
+    buildCommand: npm ci --include=dev && npm run generate && npm run build
+    startCommand: npm run db && exec node apps/api/dist/src/host.js
+    healthCheckPath: /ready
+    envVars:
+      - key: NODE_VERSION
+        value: "22.x"
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false
+      - key: ENABLE_EVAL_HOOKS
+        value: "true"
+      - key: ENABLE_ACCOUNT_MOCK_PAYMENTS
+        value: "false"
+      - key: ENABLE_ROUTE_BATCHING
+        value: "true"
+      - key: ENABLE_SURGE_DISPATCH
+        value: "true"
+      - key: SUPPORT_PROVIDER
+        value: gemini

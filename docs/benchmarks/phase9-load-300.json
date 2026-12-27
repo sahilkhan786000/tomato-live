@@ -1,0 +1,189 @@
+{
+  "beganAt": "2026-12-25T13:11:35.382Z",
+  "endedAt": "2026-12-25T13:14:02.424Z",
+  "environment": {
+    "os": "win32",
+    "release": "10.0.22631",
+    "arch": "x64",
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "logicalProcessors": 12,
+    "totalMemoryBytes": 8245329920,
+    "node": "v22.23.5"
+  },
+  "target": "http://127.0.0.1:39179",
+  "configuration": {
+    "mode": "load",
+    "orders": 300,
+    "riders": 100,
+    "restaurants": 10,
+    "customers": 200,
+    "concurrency": 32,
+    "seed": 42,
+    "arrivalSeconds": 110,
+    "drainSeconds": 100,
+    "pingSeconds": 5,
+    "offerPollSeconds": 1.25
+  },
+  "eventLoopGaps": [],
+  "api": {
+    "requests": 16605,
+    "requestWindowSeconds": 146.618,
+    "requestsPerSecond": 113.25,
+    "latencyMs": {
+      "samples": 16605,
+      "p50": 60.22,
+      "p95": 372.71,
+      "p99": 652.71
+    },
+    "clientQueueMs": {
+      "samples": 16605,
+      "p50": 0,
+      "p95": 495.24,
+      "p99": 798.4
+    },
+    "unexpectedFailures": 0,
+    "expectedBusinessRejections": 0,
+    "paymentErrors": 0,
+    "unexpectedByRoute": {},
+    "expectedByRoute": {},
+    "byRoute": {
+      "eval.actors": {
+        "requests": 1,
+        "latencyMs": {
+          "samples": 1,
+          "p50": 130.05,
+          "p95": 130.05,
+          "p99": 130.05
+        }
+      },
+      "orders.accepted": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 18.16,
+          "p95": 522.45,
+          "p99": 856.06
+        }
+      },
+      "orders.create": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 54.17,
+          "p95": 667.65,
+          "p99": 1082.02
+        }
+      },
+      "orders.delivered": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 99.57,
+          "p95": 738.06,
+          "p99": 933.46
+        }
+      },
+      "orders.picked_up": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 30.02,
+          "p95": 572.1,
+          "p99": 1119.32
+        }
+      },
+      "orders.ready": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 49.87,
+          "p95": 575.16,
+          "p99": 988.02
+        }
+      },
+      "payments.webhook": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 17.09,
+          "p95": 450.39,
+          "p99": 774.61
+        }
+      },
+      "riders.accept": {
+        "requests": 300,
+        "latencyMs": {
+          "samples": 300,
+          "p50": 104.8,
+          "p95": 1246.45,
+          "p99": 1524.92
+        }
+      },
+      "riders.location": {
+        "requests": 3000,
+        "latencyMs": {
+          "samples": 3000,
+          "p50": 82.56,
+          "p95": 294.5,
+          "p99": 465.96
+        }
+      },
+      "riders.offers": {
+        "requests": 11504,
+        "latencyMs": {
+          "samples": 11504,
+          "p50": 52.36,
+          "p95": 312.44,
+          "p99": 552.18
+        }
+      }
+    }
+  },
+  "flowErrors": [],
+  "flowErrorCount": 0,
+  "lifecycle": {
+    "creationWindowSeconds": 110.276,
+    "readyPipelineSeconds": 118.275,
+    "generated": 300,
+    "ready": 300,
+    "generatedWithin120Seconds": 300,
+    "deliveredWithin120Seconds": 242,
+    "deliveredByClient": 300,
+    "lastDeliverySeconds": 146.1,
+    "assignmentSuccessPercent": 100
+  },
+  "adversarialChecks": {},
+  "audit": {
+    "engine": "PostgreSQL 19.0 on x86_64-windows, compiled by msvc-19.44.35230, 64-bit",
+    "found": 300,
+    "paid": 300,
+    "assigned": 300,
+    "delivered": 300,
+    "expiredOffers": 0,
+    "pendingOffers": 0,
+    "duplicateAssignmentOrders": 0,
+    "batchedAssignments": 209,
+    "invalidBatchLinks": 0,
+    "global": {
+      "duplicateActiveOrders": 0,
+      "capacityViolations": 0,
+      "negativeLoads": 0,
+      "loadMismatches": 0,
+      "outOfRangeSlots": 0
+    },
+    "historical": {
+      "checkedRiders": 100,
+      "peakConcurrentLoad": 2,
+      "overCapacityRiders": 0,
+      "negativeIntervalRiders": 0,
+      "invalidIntervals": 0
+    },
+    "negativeDispatchSamples": 0,
+    "readyToFirstOfferMs": {
+      "samples": 300,
+      "p50": 535,
+      "p95": 1556,
+      "p99": 2060
+    }
+  }
+}
